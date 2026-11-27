@@ -300,7 +300,7 @@ pub fn push(
     if updates.is_empty() {
         return Ok(0);
     }
-    let mut cmd = git::network(dir, target.github);
+    let mut cmd = git::network(dir, target.github_id.is_some());
     cmd.args(["push", "--atomic", "--no-follow-tags"]);
     for (name, (old, _)) in &updates {
         cmd.arg(format!("--force-with-lease={name}:{old}"));

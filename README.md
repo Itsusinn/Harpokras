@@ -9,12 +9,20 @@ cargo install --path . --locked
 harpokras seek --repo . --jsonl commits.jsonl
 harpokras seek --repo . --csv identities.csv
 harpokras seek --github-user alice
+harpokras seek --github-user alice --include-pr-repos --csv identities.csv
+harpokras seek --github-user alice --include-pr-repos --include-forks --csv-repos --csv identities-with-repos.csv
 harpokras seek --github-org example
 harpokras replace --repo . --match 'old@example.com' --to 'new@example.com' --output out
 harpokras remove --github-org example --rules remove.toml --dry-run
 ```
 
 `--github-user` 和 `--github-org` 按所有者枚举仓库，包含 fork 和归档仓库。设置环境变量 `GITHUB_TOKEN` 后可访问授权的私有仓库。令牌需要读取仓库元数据和内容的权限，推送还需要写入内容的权限。单仓失败会记录仓库名和原因，批处理结束后以非零状态退出。
+
+`seek --github-user <账号> --include-pr-repos` 使用 `GITHUB_TOKEN` 分页读取该用户发起的 PR。已合并 PR 纳入目标仓库。开放或关闭但未合并的 PR 只纳入实际源仓库。源仓库已删除或不可见时，只扫描 GitHub 记录的 PR head 提交及其可达祖先，在 `repos` 中标为 `owner/repo@refs/pull/<编号>/head`。
+
+`--include-forks` 递归枚举自有仓库和已合并 PR 目标仓库的可访问下游 fork。单凭未合并 PR 纳入的源仓库和 PR 分支不会触发 fork 扩展。此参数也适用于 `--github-org`。仓库按 GitHub ID 去重，各自按分支和标签确定可达历史。
+
+启用 `--include-forks` 导出 CSV 或查看汇总时，harpokras 会合并分支与标签指向同一组提交的仓库，并在本次运行中跨仓库缓存提交对象的署名和父节点。即使 fork 各自新增了提交，共同祖先也只需解析一次。每个仓库从自己的分支和标签计算可达提交，`repos` 和邮箱计数保留各仓库的归属。逐提交 `--jsonl` 导出仍按仓库读取完整对象。
 
 ## seek
 
@@ -23,6 +31,8 @@ harpokras remove --github-org example --rules remove.toml --dry-run
 `--jsonl` 写入新文件，每行包含 `repository`、`commit`、`author`、`committer`、`message` 和 `emails`。身份记录包含 Git 原始姓名、邮箱、Unix 秒数和时区，绕过 mailmap。正文位置以 1 为起点，`line` 表示行号，`column` 表示 UTF-8 或原始编码的字节列。正文识别常见的邮箱写法，包括提交末尾的协作者署名。遇到非 UTF-8 字节时，记录另含 `raw_commit_base64`，可还原原始对象内容。
 
 `--csv identities.csv` 新建 UTF-8 文件，表头为 `name,email`。姓名和邮箱取自同一条作者、提交者记录，或提交说明中形如 `Co-authored-by: 姓名 <邮箱>` 的署名行（支持 `*-by`、`Cc`、`From`，字段名大小写均可）。只收录姓名和邮箱齐全的组合，按原始大小写跨提交和仓库去重，再按姓名和邮箱排序。可与 `--jsonl` 同时使用。
+
+`--csv-repos` 会给 CSV 增加 `repos` 列。每行仍对应一个唯一的姓名和邮箱组合，新列是排序后的 JSON 字符串数组。GitHub 仓库用 `owner/repo` 标识。表格软件导入 CSV 时，将列类型设为文本可以保留以 `=` 开头的原始署名。
 
 ## replace 与 remove
 

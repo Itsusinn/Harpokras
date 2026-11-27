@@ -21,6 +21,15 @@ pub enum Mode {
         /// Export unique name,email pairs across scanned repositories.
         #[arg(long)]
         csv: Option<PathBuf>,
+        /// Include merged PR targets and unmerged PR sources for --github-user (requires GITHUB_TOKEN).
+        #[arg(long, conflicts_with_all = ["repo", "github_org"])]
+        include_pr_repos: bool,
+        /// Include accessible downstream forks recursively.
+        #[arg(long, conflicts_with = "repo")]
+        include_forks: bool,
+        /// Add a repos column containing a JSON list of repositories for each identity.
+        #[arg(long, requires = "csv")]
+        csv_repos: bool,
     },
     /// Replace matching identity fields and message text.
     Replace(Rewrite),

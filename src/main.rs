@@ -1,3 +1,4 @@
+mod bulk;
 mod cli;
 mod git;
 mod object;
@@ -45,6 +46,8 @@ fn seek_targets(
     targets: Vec<Target>,
     jsonl: Option<PathBuf>,
     csv: Option<PathBuf>,
+    csv_repos: bool,
+    include_forks: bool,
 ) -> Result<Vec<String>> {
     if let Some(path) = &csv {
         ensure!(
@@ -57,7 +60,7 @@ fn seek_targets(
             "CSV and JSONL require different output paths"
         );
     }
-    let mut identities = seek::IdentityPairs::new();
+    let mut identities = seek::IdentityRepositories::new();
     let mut output = jsonl
         .map(|p| {
             fs::File::create_new(&p)
@@ -66,52 +69,65 @@ fn seek_targets(
         })
         .transpose()?;
     let mut totals = seek::Totals::new();
-    let failed = batch(targets, |target| {
-        let snapshot = Snapshot::read(target)?;
-        let temp;
-        let dir = if let Some(local) = &target.local {
-            local.as_path()
-        } else {
-            temp = TempDir::new()?;
-            snapshot.prepare(temp.path(), target)?;
-            temp.path()
-        };
-        if warn_shallow(dir, &snapshot)? {
-            eprintln!(
-                "{}: shallow repository; scanning incomplete history",
-                target.label
-            );
+    let mut record = |labels: &[String],
+                      counts: std::collections::BTreeMap<String, usize>,
+                      pairs: seek::IdentityPairs| {
+        for pair in pairs {
+            let repos = identities.entry(pair).or_default();
+            if csv_repos {
+                repos.extend(labels.iter().cloned());
+            }
         }
-        let start = output.as_mut().map(Seek::stream_position).transpose()?;
-        let mut repo_pairs = seek::IdentityPairs::new();
-        let result = seek::scan(
-            dir,
-            &snapshot,
-            &target.label,
-            output.as_mut().map(|w| w as &mut dyn Write),
-            csv.as_ref().map(|_| &mut repo_pairs),
-        );
-        if result.is_err()
-            && let (Some(out), Some(start)) = (&mut output, start)
-        {
-            out.seek(SeekFrom::Start(start))?;
-            out.get_mut().set_len(start)?;
-        }
-        let counts = result?;
-        identities.append(&mut repo_pairs);
         for (email, count) in counts {
             let (repos, commits) = totals.entry(email).or_default();
-            *repos += 1;
-            *commits += count;
+            *repos += labels.len();
+            *commits += count * labels.len();
         }
-        eprintln!("{}: scanned", target.label);
-        Ok(())
-    })?;
+    };
+    let failed = if include_forks && output.is_none() {
+        bulk::scan(&targets, csv.is_some(), &mut record)?
+    } else {
+        batch(targets, |target| {
+            let snapshot = Snapshot::read(target)?;
+            let temp;
+            let dir = if let Some(local) = &target.local {
+                local.as_path()
+            } else {
+                temp = TempDir::new()?;
+                snapshot.prepare(temp.path(), target)?;
+                temp.path()
+            };
+            if warn_shallow(dir, &snapshot)? {
+                eprintln!(
+                    "{}: shallow repository; scanning incomplete history",
+                    target.label
+                );
+            }
+            let start = output.as_mut().map(Seek::stream_position).transpose()?;
+            let mut repo_pairs = seek::IdentityPairs::new();
+            let result = seek::scan(
+                dir,
+                &snapshot,
+                &target.label,
+                output.as_mut().map(|w| w as &mut dyn Write),
+                csv.as_ref().map(|_| &mut repo_pairs),
+            );
+            if result.is_err()
+                && let (Some(out), Some(start)) = (&mut output, start)
+            {
+                out.seek(SeekFrom::Start(start))?;
+                out.get_mut().set_len(start)?;
+            }
+            record(std::slice::from_ref(&target.label), result?, repo_pairs);
+            eprintln!("{}: scanned", target.label);
+            Ok(())
+        })?
+    };
     if let Some(out) = output.as_mut() {
         out.flush()?;
     }
     if let Some(path) = csv {
-        seek::write_csv(&path, &identities)
+        seek::write_csv(&path, &identities, csv_repos)
             .with_context(|| format!("writing CSV {}", path.display()))?;
     }
     let stdout = std::io::stdout();
@@ -199,14 +215,27 @@ fn rewrite_mode(args: &Rewrite, remove: bool) -> Result<Vec<String>> {
             "--ref expects refs/heads/... or refs/tags/..."
         );
     }
-    batch(source::targets(&args.source)?, |target| {
+    batch(source::targets(&args.source, false, false)?, |target| {
         rewrite_one(target, args, &rules)
     })
 }
 
 fn main() -> Result<()> {
     let failed = match Cli::parse().command {
-        Mode::Seek { source, jsonl, csv } => seek_targets(source::targets(&source)?, jsonl, csv)?,
+        Mode::Seek {
+            source,
+            jsonl,
+            csv,
+            include_pr_repos,
+            include_forks,
+            csv_repos,
+        } => seek_targets(
+            source::targets(&source, include_pr_repos, include_forks)?,
+            jsonl,
+            csv,
+            csv_repos,
+            include_forks,
+        )?,
         Mode::Replace(args) => rewrite_mode(&args, false)?,
         Mode::Remove(args) => rewrite_mode(&args, true)?,
     };

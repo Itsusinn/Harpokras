@@ -76,7 +76,9 @@ fn add_identity(pairs: &mut IdentityPairs, name: &[u8], email: &[u8]) {
     }
 }
 
-pub fn write_csv(path: &Path, pairs: &IdentityPairs) -> Result<()> {
+pub type IdentityRepositories = BTreeMap<(String, String), BTreeSet<String>>;
+
+pub fn write_csv(path: &Path, pairs: &IdentityRepositories, with_repos: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -86,14 +88,79 @@ pub fn write_csv(path: &Path, pairs: &IdentityPairs) -> Result<()> {
         let mut csv = csv::WriterBuilder::new()
             .terminator(csv::Terminator::CRLF)
             .from_writer(&mut temp);
-        csv.write_record(["name", "email"])?;
-        for (name, email) in pairs {
-            csv.write_record([name, email])?;
+        if with_repos {
+            csv.write_record(["name", "email", "repos"])?;
+        } else {
+            csv.write_record(["name", "email"])?;
+        }
+        for ((name, email), repos) in pairs {
+            if with_repos {
+                csv.write_record([name, email, &serde_json::to_string(repos)?])?;
+            } else {
+                csv.write_record([name, email])?;
+            }
         }
         csv.flush()?;
     }
     temp.persist_noclobber(path)?;
     Ok(())
+}
+
+fn fields<'a>(
+    commit: &Object<'a>,
+    mut identities: Option<&mut IdentityPairs>,
+) -> Result<(Identity<'a>, Identity<'a>, Vec<Occurrence<'a>>)> {
+    let author = Identity::parse(commit.header(b"author ")?)?;
+    let committer = Identity::parse(commit.header(b"committer ")?)?;
+    let mut emails = Vec::new();
+    for (field, id) in [("author.email", &author), ("committer.email", &committer)] {
+        if let Some(pairs) = identities.as_deref_mut() {
+            add_identity(pairs, id.name, id.email);
+        }
+        if !id.email.is_empty() {
+            emails.push(Occurrence {
+                email: String::from_utf8_lossy(id.email),
+                field,
+                line: None,
+                column: None,
+            });
+        }
+    }
+    for (line_idx, line) in commit.message.split(|&b| b == b'\n').enumerate() {
+        if let Some(pairs) = identities.as_deref_mut()
+            && let Some(captures) = SIGNER.captures(line)
+        {
+            add_identity(pairs, captures[1].trim_ascii(), &captures[2]);
+        }
+        for m in EMAIL.find_iter(line) {
+            emails.push(Occurrence {
+                email: String::from_utf8_lossy(m.as_bytes()),
+                field: "message",
+                line: Some(line_idx + 1),
+                column: Some(m.start() + 1),
+            });
+        }
+    }
+    Ok((author, committer, emails))
+}
+
+fn unique_emails<'a>(emails: &'a [Occurrence<'_>]) -> BTreeSet<&'a str> {
+    emails.iter().map(|e| e.email.as_ref()).collect()
+}
+
+pub fn commit_facts(
+    commit: &Object<'_>,
+    collect_pairs: bool,
+) -> Result<(Vec<String>, IdentityPairs)> {
+    let mut pairs = IdentityPairs::new();
+    let (_, _, emails) = fields(commit, collect_pairs.then_some(&mut pairs))?;
+    Ok((
+        unique_emails(&emails)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        pairs,
+    ))
 }
 
 pub fn scan(
@@ -108,38 +175,8 @@ pub fn scan(
     for oid in snapshot.commits(dir)? {
         let raw = objects.read(&oid)?;
         let commit = Object::parse(&raw)?;
-        let author = Identity::parse(commit.header(b"author ")?)?;
-        let committer = Identity::parse(commit.header(b"committer ")?)?;
-        let mut emails = Vec::new();
-        for (field, id) in [("author.email", &author), ("committer.email", &committer)] {
-            if let Some(pairs) = identities.as_deref_mut() {
-                add_identity(pairs, id.name, id.email);
-            }
-            if !id.email.is_empty() {
-                emails.push(Occurrence {
-                    email: String::from_utf8_lossy(id.email),
-                    field,
-                    line: None,
-                    column: None,
-                });
-            }
-        }
-        for (line_idx, line) in commit.message.split(|&b| b == b'\n').enumerate() {
-            if let Some(pairs) = identities.as_deref_mut()
-                && let Some(captures) = SIGNER.captures(line)
-            {
-                add_identity(pairs, captures[1].trim_ascii(), &captures[2]);
-            }
-            for m in EMAIL.find_iter(line) {
-                emails.push(Occurrence {
-                    email: String::from_utf8_lossy(m.as_bytes()),
-                    field: "message",
-                    line: Some(line_idx + 1),
-                    column: Some(m.start() + 1),
-                });
-            }
-        }
-        let unique: BTreeSet<_> = emails.iter().map(|m| m.email.as_ref()).collect();
+        let (author, committer, emails) = fields(&commit, identities.as_deref_mut())?;
+        let unique = unique_emails(&emails);
         for email in unique {
             *counts.entry(email.to_owned()).or_default() += 1;
         }

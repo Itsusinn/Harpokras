@@ -17,7 +17,9 @@ pub struct Target {
     pub name: String,
     pub url: String,
     pub local: Option<PathBuf>,
-    pub github: bool,
+    pub github_id: Option<String>,
+    expand_forks: bool,
+    pub pr_head: Option<String>,
 }
 
 impl Target {
@@ -70,7 +72,9 @@ impl Target {
             label,
             url,
             local,
-            github: false,
+            github_id: None,
+            expand_forks: false,
+            pr_head: None,
         })
     }
     pub fn push_url(&self) -> Result<String> {
@@ -98,14 +102,42 @@ struct Owner {
 }
 #[derive(Deserialize)]
 struct Repo {
-    id: u64,
+    node_id: String,
     name: String,
     full_name: String,
     clone_url: String,
     owner: Owner,
+    forks_count: usize,
 }
 
-pub fn targets(args: &Source) -> Result<Vec<Target>> {
+fn insert_repo(repos: &mut BTreeMap<String, Target>, repo: Repo, descendants: bool) -> Result<()> {
+    ensure!(
+        !repo.name.is_empty()
+            && repo.name != "."
+            && repo.name != ".."
+            && repo
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "invalid repository name"
+    );
+    let expand = descendants && repo.forks_count > 0;
+    repos
+        .entry(repo.node_id.clone())
+        .and_modify(|t| t.expand_forks |= expand)
+        .or_insert(Target {
+            label: repo.full_name,
+            name: repo.name,
+            url: repo.clone_url,
+            local: None,
+            github_id: Some(repo.node_id),
+            expand_forks: expand,
+            pr_head: None,
+        });
+    Ok(())
+}
+
+pub fn targets(args: &Source, include_pr_repos: bool, include_forks: bool) -> Result<Vec<Target>> {
     if let Some(input) = &args.repo {
         return Ok(vec![Target::repo(input)?]);
     }
@@ -116,10 +148,29 @@ pub fn targets(args: &Source) -> Result<Vec<Target>> {
         .or(args.github_user.as_ref())
         .context("missing owner")?;
     let token = env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty());
-    discover("https://api.github.com/", owner, org, token.as_deref())
+    discover(
+        "https://api.github.com/",
+        owner,
+        org,
+        token.as_deref(),
+        include_pr_repos,
+        include_forks,
+    )
 }
 
-fn discover(api: &str, owner: &str, org: bool, token: Option<&str>) -> Result<Vec<Target>> {
+fn discover(
+    api: &str,
+    owner: &str,
+    org: bool,
+    token: Option<&str>,
+    include_pr_repos: bool,
+    include_forks: bool,
+) -> Result<Vec<Target>> {
+    let pr_token = if include_pr_repos {
+        Some(token.context("--include-pr-repos requires GITHUB_TOKEN for GitHub GraphQL")?)
+    } else {
+        None
+    };
     ensure!(
         !owner.is_empty()
             && owner
@@ -141,62 +192,91 @@ fn discover(api: &str, owner: &str, org: bool, token: Option<&str>) -> Result<Ve
     }
     let mut repos = BTreeMap::new();
     for endpoint in endpoints {
-        for page in 1.. {
-            let mut url = Url::parse(&endpoint)?;
+        let mut url = Url::parse(&endpoint)?;
+        if endpoint.ends_with("/user/repos") {
+            url.query_pairs_mut().append_pair("visibility", "all");
+        } else {
             url.query_pairs_mut()
-                .append_pair("per_page", "100")
-                .append_pair("page", &page.to_string());
-            if endpoint.ends_with("/user/repos") {
-                url.query_pairs_mut().append_pair("visibility", "all");
-            } else {
-                url.query_pairs_mut()
-                    .append_pair("type", if org { "all" } else { "owner" });
-            }
-            let mut req = client
-                .get(url)
-                .header("Accept", "application/vnd.github+json");
-            if let Some(token) = token {
-                req = req.bearer_auth(token);
-            }
-            let response = req.send()?.error_for_status()?;
-            let more = response.headers().get_all(LINK).iter().any(|v| {
-                v.to_str()
-                    .unwrap_or("")
-                    .split(',')
-                    .any(|p| p.contains("rel=\"next\""))
-            });
-            for repo in response.json::<Vec<Repo>>()? {
-                if repo.owner.login.eq_ignore_ascii_case(owner) {
-                    ensure!(
-                        !repo.name.is_empty()
-                            && repo.name != "."
-                            && repo.name != ".."
-                            && repo
-                                .name
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-                        "invalid repository name"
-                    );
-                    repos.insert(
-                        repo.id,
-                        Target {
-                            label: repo.full_name,
-                            name: repo.name,
-                            url: repo.clone_url,
-                            local: None,
-                            github: true,
-                        },
-                    );
-                }
-            }
-            if !more {
-                break;
+                .append_pair("type", if org { "all" } else { "owner" });
+        }
+        for repo in repo_pages(&client, url, token)? {
+            if repo.owner.login.eq_ignore_ascii_case(owner) {
+                insert_repo(&mut repos, repo, true)?;
             }
         }
+    }
+    if let Some(token) = pr_token {
+        let owned = repos.len();
+        let count = github::collect(&client, &format!("{api}graphql"), owner, token, &mut repos)?;
+        eprintln!(
+            "{owner}: {owned} owned repositories, {count} authored PRs, {} distinct scan targets",
+            repos.len()
+        );
+    }
+    if include_forks {
+        let mut expanded = BTreeSet::new();
+        loop {
+            let parents: Vec<_> = repos
+                .iter()
+                .filter(|(id, t)| t.expand_forks && !expanded.contains(*id))
+                .map(|(id, t)| (id.clone(), t.label.clone()))
+                .collect();
+            if parents.is_empty() {
+                break;
+            }
+            for (id, label) in parents {
+                let children = if let Some(token) = token {
+                    github::forks(&client, &format!("{api}graphql"), &id, token)
+                } else {
+                    repo_pages(
+                        &client,
+                        Url::parse(&format!("{api}repos/{label}/forks"))?,
+                        None,
+                    )
+                }
+                .with_context(|| format!("listing forks of {label}"))?;
+                for child in children {
+                    insert_repo(&mut repos, child, true)?;
+                }
+                expanded.insert(id);
+            }
+        }
+        eprintln!(
+            "Including downstream forks: {} distinct scan targets",
+            repos.len()
+        );
     }
     let mut targets: Vec<_> = repos.into_values().collect();
     targets.sort_by(|a, b| a.label.cmp(&b.label));
     Ok(targets)
+}
+
+fn repo_pages(client: &Client, endpoint: Url, token: Option<&str>) -> Result<Vec<Repo>> {
+    let mut repos = Vec::new();
+    for page in 1.. {
+        let mut url = endpoint.clone();
+        url.query_pairs_mut()
+            .append_pair("per_page", "100")
+            .append_pair("page", &page.to_string());
+        let mut req = client
+            .get(url)
+            .header("Accept", "application/vnd.github+json");
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        let response = req.send()?.error_for_status()?;
+        let more = response.headers().get_all(LINK).iter().any(|v| {
+            v.to_str()
+                .unwrap_or("")
+                .split(',')
+                .any(|p| p.contains("rel=\"next\""))
+        });
+        repos.extend(response.json::<Vec<Repo>>()?);
+        if !more {
+            break;
+        }
+    }
+    Ok(repos)
 }
 
 #[derive(Default)]
@@ -211,6 +291,13 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn read(target: &Target) -> Result<Self> {
+        if let Some(oid) = &target.pr_head {
+            return Ok(Self {
+                head: Some(oid.clone()),
+                format: if oid.len() == 64 { "sha256" } else { "sha1" }.into(),
+                ..Self::default()
+            });
+        }
         let mut s = Self::default();
         if let Some(path) = &target.local {
             let list = string(git(
@@ -238,7 +325,7 @@ impl Snapshot {
             s.shallow =
                 string(git(path, &["rev-parse", "--is-shallow-repository"], None)?)? == "true";
         } else {
-            let mut cmd = git::network(Path::new("."), target.github);
+            let mut cmd = git::network(Path::new("."), target.github_id.is_some());
             cmd.args([
                 "ls-remote",
                 "--symref",
@@ -308,7 +395,7 @@ impl Snapshot {
         let tips = self.tips();
         if !tips.is_empty() {
             let input = tips.into_iter().collect::<Vec<_>>().join("\n") + "\n";
-            let mut cmd = git::network(dir, target.github);
+            let mut cmd = git::network(dir, target.github_id.is_some());
             cmd.args([
                 "fetch",
                 "--stdin",
@@ -348,6 +435,8 @@ fn optional_ref(path: &Path, args: &[&str]) -> Result<Option<String>> {
     );
     Ok(Some(string(out.stdout)?))
 }
+
+mod github;
 
 #[cfg(test)]
 mod tests;
