@@ -61,12 +61,47 @@ struct Record<'a> {
 }
 
 pub type Totals = BTreeMap<String, (usize, usize)>;
+pub type IdentityPairs = BTreeSet<(String, String)>;
+
+static SIGNER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)^(?:[a-z][a-z0-9-]*-by|cc|from):[ \t]*([^<>\r\n]+?)[ \t]*<([^<>\s@]+@[^<>\s@]+)>[ \t]*\r?$").unwrap()
+});
+
+fn add_identity(pairs: &mut IdentityPairs, name: &[u8], email: &[u8]) {
+    if !name.is_empty() && !email.is_empty() {
+        pairs.insert((
+            String::from_utf8_lossy(name).into_owned(),
+            String::from_utf8_lossy(email).into_owned(),
+        ));
+    }
+}
+
+pub fn write_csv(path: &Path, pairs: &IdentityPairs) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut csv = csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(&mut temp);
+        csv.write_record(["name", "email"])?;
+        for (name, email) in pairs {
+            csv.write_record([name, email])?;
+        }
+        csv.flush()?;
+    }
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
 
 pub fn scan(
     dir: &Path,
     snapshot: &Snapshot,
     repo: &str,
     mut jsonl: Option<&mut dyn Write>,
+    mut identities: Option<&mut IdentityPairs>,
 ) -> Result<BTreeMap<String, usize>> {
     let mut counts = BTreeMap::new();
     let mut objects = Objects::new(dir)?;
@@ -77,6 +112,9 @@ pub fn scan(
         let committer = Identity::parse(commit.header(b"committer ")?)?;
         let mut emails = Vec::new();
         for (field, id) in [("author.email", &author), ("committer.email", &committer)] {
+            if let Some(pairs) = identities.as_deref_mut() {
+                add_identity(pairs, id.name, id.email);
+            }
             if !id.email.is_empty() {
                 emails.push(Occurrence {
                     email: String::from_utf8_lossy(id.email),
@@ -87,6 +125,11 @@ pub fn scan(
             }
         }
         for (line_idx, line) in commit.message.split(|&b| b == b'\n').enumerate() {
+            if let Some(pairs) = identities.as_deref_mut()
+                && let Some(captures) = SIGNER.captures(line)
+            {
+                add_identity(pairs, captures[1].trim_ascii(), &captures[2]);
+            }
             for m in EMAIL.find_iter(line) {
                 emails.push(Occurrence {
                     email: String::from_utf8_lossy(m.as_bytes()),

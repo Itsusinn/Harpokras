@@ -41,7 +41,23 @@ fn warn_shallow(dir: &Path, snapshot: &Snapshot) -> Result<bool> {
         )?)? == "true")
 }
 
-fn seek_targets(targets: Vec<Target>, jsonl: Option<PathBuf>) -> Result<Vec<String>> {
+fn seek_targets(
+    targets: Vec<Target>,
+    jsonl: Option<PathBuf>,
+    csv: Option<PathBuf>,
+) -> Result<Vec<String>> {
+    if let Some(path) = &csv {
+        ensure!(
+            !path.try_exists()?,
+            "CSV already exists: {}",
+            path.display()
+        );
+        ensure!(
+            jsonl.as_ref() != Some(path),
+            "CSV and JSONL require different output paths"
+        );
+    }
+    let mut identities = seek::IdentityPairs::new();
     let mut output = jsonl
         .map(|p| {
             fs::File::create_new(&p)
@@ -67,11 +83,13 @@ fn seek_targets(targets: Vec<Target>, jsonl: Option<PathBuf>) -> Result<Vec<Stri
             );
         }
         let start = output.as_mut().map(Seek::stream_position).transpose()?;
+        let mut repo_pairs = seek::IdentityPairs::new();
         let result = seek::scan(
             dir,
             &snapshot,
             &target.label,
             output.as_mut().map(|w| w as &mut dyn Write),
+            csv.as_ref().map(|_| &mut repo_pairs),
         );
         if result.is_err()
             && let (Some(out), Some(start)) = (&mut output, start)
@@ -80,6 +98,7 @@ fn seek_targets(targets: Vec<Target>, jsonl: Option<PathBuf>) -> Result<Vec<Stri
             out.get_mut().set_len(start)?;
         }
         let counts = result?;
+        identities.append(&mut repo_pairs);
         for (email, count) in counts {
             let (repos, commits) = totals.entry(email).or_default();
             *repos += 1;
@@ -90,6 +109,10 @@ fn seek_targets(targets: Vec<Target>, jsonl: Option<PathBuf>) -> Result<Vec<Stri
     })?;
     if let Some(out) = output.as_mut() {
         out.flush()?;
+    }
+    if let Some(path) = csv {
+        seek::write_csv(&path, &identities)
+            .with_context(|| format!("writing CSV {}", path.display()))?;
     }
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -183,7 +206,7 @@ fn rewrite_mode(args: &Rewrite, remove: bool) -> Result<Vec<String>> {
 
 fn main() -> Result<()> {
     let failed = match Cli::parse().command {
-        Mode::Seek { source, jsonl } => seek_targets(source::targets(&source)?, jsonl)?,
+        Mode::Seek { source, jsonl, csv } => seek_targets(source::targets(&source)?, jsonl, csv)?,
         Mode::Replace(args) => rewrite_mode(&args, false)?,
         Mode::Remove(args) => rewrite_mode(&args, true)?,
     };

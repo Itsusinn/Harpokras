@@ -119,7 +119,12 @@ fn paginated_public_and_private_discovery_continues_after_repo_failure() {
         ["Broken", "Private", "Public"]
     );
     let jsonl = temp.path().join("commits.jsonl");
-    let failed = crate::seek_targets(targets, Some(jsonl.clone())).unwrap();
+    let csv = temp.path().join("identities.csv");
+    let failed = crate::seek_targets(targets, Some(jsonl.clone()), Some(csv.clone())).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(csv).unwrap(),
+        "name,email\r\nA,same@example.test\r\nB,same@example.test\r\n"
+    );
     assert_eq!(failed, ["Alice/Broken"]);
     let records = std::fs::read_to_string(jsonl).unwrap();
     let rows: Vec<Value> = records

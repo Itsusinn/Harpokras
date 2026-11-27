@@ -7,6 +7,7 @@ Harpokras 是一个 Rust 命令行工具，用于从 Git 提交中收集邮箱�
 ```powershell
 cargo install --path . --locked
 harpokras seek --repo . --jsonl commits.jsonl
+harpokras seek --repo . --csv identities.csv
 harpokras seek --github-user alice
 harpokras seek --github-org example
 harpokras replace --repo . --match 'old@example.com' --to 'new@example.com' --output out
@@ -20,6 +21,8 @@ harpokras remove --github-org example --rules remove.toml --dry-run
 终端按原样出现的邮箱统计仓库数和提交数，大小写有别。同一邮箱在一条提交中出现多次计为一次。扫描范围为分支、标签以及本地远程跟踪分支和当前 HEAD 可达的提交。浅克隆只扫描已有历史，并在标准错误输出中提示。
 
 `--jsonl` 写入新文件，每行包含 `repository`、`commit`、`author`、`committer`、`message` 和 `emails`。身份记录包含 Git 原始姓名、邮箱、Unix 秒数和时区，绕过 mailmap。正文位置以 1 为起点，`line` 表示行号，`column` 表示 UTF-8 或原始编码的字节列。正文识别常见的邮箱写法，包括提交末尾的协作者署名。遇到非 UTF-8 字节时，记录另含 `raw_commit_base64`，可还原原始对象内容。
+
+`--csv identities.csv` 新建 UTF-8 文件，表头为 `name,email`。姓名和邮箱取自同一条作者、提交者记录，或提交说明中形如 `Co-authored-by: 姓名 <邮箱>` 的署名行（支持 `*-by`、`Cc`、`From`，字段名大小写均可）。只收录姓名和邮箱齐全的组合，按原始大小写跨提交和仓库去重，再按姓名和邮箱排序。可与 `--jsonl` 同时使用。
 
 ## replace 与 remove
 

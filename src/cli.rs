@@ -18,6 +18,9 @@ pub enum Mode {
         /// Write one record per repository and commit.
         #[arg(long)]
         jsonl: Option<PathBuf>,
+        /// Export unique name,email pairs across scanned repositories.
+        #[arg(long)]
+        csv: Option<PathBuf>,
     },
     /// Replace matching identity fields and message text.
     Replace(Rewrite),

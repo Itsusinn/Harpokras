@@ -156,6 +156,46 @@ impl History {
 }
 
 #[test]
+fn seek_csv_pairs_names_with_their_own_email() {
+    let h = History::new();
+    let raw = format!(
+        "tree {}\nauthor 李, \"Q\" <personal@example.org> 1700000000 +0830\ncommitter 李, \"Q\" <work@example.org> 1700000000 +0830\n\nContact help@example.org\n\nCo-authored-by: 李, \"Q\" <personal@example.org>\nReviewed-by: Kay <work@example.org>\nSigned-off-by: Eve <old@example.com>\nCc: <unnamed@example.org>\n",
+        h.tree
+    );
+    let tip = object(&h.repo, "commit", raw.as_bytes());
+    git(&h.repo, &["update-ref", "refs/heads/csv", &tip]);
+    let csv = h.path("pairs.csv");
+    let args = ["seek", "--repo", ".", "--csv", st(&csv)];
+    ok(app(&h.repo, &args));
+
+    let mut reader = csv::Reader::from_path(&csv).unwrap();
+    assert_eq!(
+        reader.headers().unwrap().iter().collect::<Vec<_>>(),
+        ["name", "email"]
+    );
+    let rows: Vec<(String, String)> = reader.deserialize().map(Result::unwrap).collect();
+    assert!(rows.windows(2).all(|w| w[0] < w[1]));
+    for (name, email) in [
+        ("Alice", "old@example.com"),
+        ("Builder", "old@example.com"),
+        ("Eve", "old@example.com"),
+        ("Kay", "work@example.org"),
+        ("李, \"Q\"", "personal@example.org"),
+        ("李, \"Q\"", "work@example.org"),
+    ] {
+        assert!(rows.contains(&(name.into(), email.into())));
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|(_, e)| e == "help@example.org" || e == "unnamed@example.org")
+    );
+    let original = fs::read(&csv).unwrap();
+    assert!(!app(&h.repo, &args).status.success());
+    assert_eq!(original, fs::read(csv).unwrap());
+}
+
+#[test]
 fn seek_and_rewrite_graph() {
     let h = History::new();
     let tracking = commit(
